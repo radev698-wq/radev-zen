@@ -26,7 +26,7 @@ from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, Con
 CONFIG_BOT_TOKEN = "9175887472:AAGxEwHi3PgnHQ2x7MTg4nefp4gcuGqrsMg"
 CONFIG_ZENEX_API_KEY = "ZNX_4KOEALNZJR49DGN0YKHGGJ6D"
 CONFIG_ZENEX_BASE_URL = "https://api.zenexnetwork.com"
-CONFIG_ADMIN_ID = 7167044847
+CONFIG_ADMIN_ID = 8464117784
 CONFIG_OTP_GROUP_ID = -1005796432990
 
 try:
@@ -49,7 +49,7 @@ SETTINGS_FILE = "settings.json"
 
 BOT_USERNAME = None
 
-ADMIN_ID = int(os.getenv("ADMIN_ID", str(CONFIG_ADMIN_ID or "7167044847")))
+ADMIN_ID = int(os.getenv("ADMIN_ID", str(CONFIG_ADMIN_ID or "8464117784")))
 ADMINS = [ADMIN_ID]
 OTP_GROUP_ID = int(os.getenv("OTP_GROUP_ID", str(CONFIG_OTP_GROUP_ID or "-1005796432990")))
 
