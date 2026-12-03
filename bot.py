@@ -26,7 +26,7 @@ from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, Con
 CONFIG_BOT_TOKEN = "9175887472:AAGxEwHi3PgnHQ2x7MTg4nefp4gcuGqrsMg"
 CONFIG_ZENEX_API_KEY = "ZNX_4KOEALNZJR49DGN0YKHGGJ6D"
 CONFIG_ZENEX_BASE_URL = "https://api.zenexnetwork.com"
-CONFIG_ADMIN_ID = 8464117784
+CONFIG_ADMIN_ID = 7167044847
 CONFIG_OTP_GROUP_ID = -1005796432990
 
 try:
@@ -49,7 +49,7 @@ SETTINGS_FILE = "settings.json"
 
 BOT_USERNAME = None
 
-ADMIN_ID = int(os.getenv("ADMIN_ID", str(CONFIG_ADMIN_ID or "8464117784")))
+ADMIN_ID = int(os.getenv("ADMIN_ID", str(CONFIG_ADMIN_ID or "7167044847")))
 ADMINS = [ADMIN_ID]
 OTP_GROUP_ID = int(os.getenv("OTP_GROUP_ID", str(CONFIG_OTP_GROUP_ID or "-1005796432990")))
 
@@ -758,7 +758,6 @@ def detect_service(full_sms):
         "bkash": "BKASH", "nagad": "NAGAD", "stripe": "STRIPE",
         "line": "LINE", "wechat": "WECHAT", "viber": "VIBER",
         "signal": "SIGNAL", "pubg": "PUBG", "free fire": "FREE FIRE",
-        "imo": "IMO",
     }
     for keyword, service_name in sorted(service_keywords.items(), key=lambda x: len(x[0]), reverse=True):
         if keyword in sms_lower:
@@ -1244,7 +1243,7 @@ async def show_app_selection(update, context):
     await status.edit_text(msg, parse_mode="HTML",
                             reply_markup=InlineKeyboardMarkup(kb))
 
-# ==================== AUTO OTP MONITOR (FIX #2) ====================
+# ==================== AUTO OTP MONITOR (UPDATED #1) ====================
 async def monitor_loop(app):
     while True:
         try:
@@ -1298,13 +1297,7 @@ async def monitor_loop(app):
                         country_flag, country_name = get_country_info(num)
                         clean_num = num.replace('+', '').strip()
                         flag_tg = get_country_tg_flag(country_flag)
-
-                        # ★★★ FIX #2: ignore auto/unknown and fallback to SMS detection ★★★
-                        _stored_app = str(details.get("app") or "").strip()
-                        if _stored_app.lower() in ("", "auto", "unknown", "none"):
-                            purchased_app = detect_service(full_sms)
-                        else:
-                            purchased_app = _stored_app
+                        purchased_app = details.get("app") or detect_service(full_sms)
                         app_em = get_platform_icon(purchased_app)
 
                         if HAS_COPY_BTN:
@@ -1326,7 +1319,7 @@ async def monitor_loop(app):
                         channel_url = settings.get("channel_url", "https://t.me/FastTrack_OTP_Update")
                         masked = mask_number(clean_num)
 
-                        # ★★★ SERVICE NAME + REWARD AMOUNT (FIX #2 output) ★★★
+                        # ★★★ SERVICE NAME + REWARD AMOUNT ★★★
                         service_display = str(purchased_app).upper()
                         user_msg = (
                             f"🔔 <b>NEW OTP RECEIVED!</b>\n"
@@ -1465,6 +1458,7 @@ async def register_active_number(uid, number, range_text, app_name=None):
         save_number_range_info(uid, clean_num, range_text)
     return clean_num
 
+# ==================== FAST ALLOCATE (UPDATED #2 — 4 NUMBERS) ====================
 async def fast_allocate_number(query, context, range_text, sid):
     uid = query.from_user.id
 
@@ -1472,17 +1466,34 @@ async def fast_allocate_number(query, context, range_text, sid):
         await query.message.edit_text("🚫 YOU ARE BANNED 🚫")
         return
 
-    res = None
-    clean_num = None
-    for _ in range(3):
-        res = await fetch_number_async(range_text)
-        if not res or not res.get("number"):
-            break
-        clean_num = await register_active_number(uid, res["number"], range_text, sid)
-        if clean_num:
-            break
+    # ★★★ 4 numbers fetch concurrently ★★★
+    fetch_tasks = [fetch_number_async(range_text) for _ in range(4)]
+    raw_results = await asyncio.gather(*fetch_tasks)
 
-    if not res or not clean_num:
+    num_entries = []
+    for res in raw_results:
+        if not res or not res.get("number"):
+            continue
+        clean_num = None
+        for _ in range(2):
+            clean_num = await register_active_number(uid, res["number"], range_text, sid)
+            if clean_num:
+                break
+            new_res = await fetch_number_async(range_text)
+            if new_res and new_res.get("number"):
+                res = new_res
+            else:
+                break
+        if clean_num:
+            add_number_taken(uid, 1)
+            num_entries.append({
+                "num": clean_num,
+                "otp_now": res.get("otp_now", False),
+                "otp": res.get("otp"),
+                "sms": res.get("sms"),
+            })
+
+    if not num_entries:
         await query.message.edit_text(
             "❌ <b>Number পাওয়া যায়নি।</b>\n\n"
             "<blockquote>⚠️ এই range-এ এখন number নেই বা server busy।\n"
@@ -1494,40 +1505,74 @@ async def fast_allocate_number(query, context, range_text, sid):
         )
         return
 
-    add_number_taken(uid, 1)
     last_range[uid] = range_text
-    country_flag, country_name = get_country_info(clean_num)
+    country_flag, country_name = get_country_info(num_entries[0]["num"])
 
-    if res.get("otp_now") and res.get("otp"):
-        otp_safe = html.escape(str(res["otp"]))
-        sms_safe  = html.escape(str(res.get("sms") or ""))
-        _s = load_settings()
-        otp_bonus = _s.get("otp_bonus", OTP_RATE)
-        await update_db_balance(uid, otp_bonus)
-        add_otp_received(uid)
-        log_global_activity(uid, "OTP_RECEIVED", {"number": clean_num, "otp": res["otp"]})
-        text = (
-            f"✅ <b>YOUR NUMBER</b> ✅\n\n"
-            f"<blockquote>🌍 COUNTRY: <code>{country_flag} {html.escape(country_name)}</code></blockquote>\n"
-            f"<blockquote>📶 RANGE: <code>{range_text}</code></blockquote>\n"
-            f"<blockquote>📞 NUMBER: <code>+{clean_num}</code></blockquote>\n"
-            f"<blockquote>🔑 OTP: <code>{otp_safe}</code></blockquote>"
-            + (f"\n<blockquote>📩 SMS: <code>{sms_safe}</code></blockquote>" if sms_safe else "")
-            + f"\n\n<b>✅ OTP RECEIVED! +{otp_bonus:.2f} BDT ADDED</b>"
-        )
-    else:
-        text = (
-            f"✅ <b>YOUR NUMBER</b> ✅\n\n"
-            f"<blockquote>🌍 COUNTRY: <code>{country_flag} {html.escape(country_name)}</code></blockquote>\n"
-            f"<blockquote>📶 RANGE: <code>{range_text}</code></blockquote>\n"
-            f"<blockquote>📞 NUMBER: <code>+{clean_num}</code></blockquote>\n\n"
-            f"<b>📩 SMS STATUS: ⏳ WAITING...</b>"
-        )
+    _s = load_settings()
+    otp_bonus = _s.get("otp_bonus", OTP_RATE)
 
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🔄 SAME RANGE", callback_data="same_range", style="primary")],
-        [InlineKeyboardButton("📢 OTP GROUP", url="https://t.me/FastTrack_OTP_Live_Feed", style="primary")]
-    ])
+    num_lines = []
+    for idx, entry in enumerate(num_entries, 1):
+        if entry["otp_now"] and entry["otp"]:
+            otp_safe = html.escape(str(entry["otp"]))
+            sms_safe = html.escape(str(entry.get("sms") or ""))
+            await update_db_balance(uid, otp_bonus)
+            add_otp_received(uid)
+            log_global_activity(uid, "OTP_RECEIVED", {"number": entry["num"], "otp": entry["otp"]})
+            line = (
+                f"<blockquote>{idx}️⃣ 📞 <code>+{entry['num']}</code>\n"
+                f"🔑 OTP: <code>{otp_safe}</code>"
+                + (f"\n📩 SMS: <code>{sms_safe}</code>" if sms_safe else "")
+                + f"\n💰 +{otp_bonus:.2f} BDT ADDED</blockquote>"
+            )
+        else:
+            line = f"<blockquote>{idx}️⃣ 📞 <code>+{entry['num']}</code></blockquote>"
+        num_lines.append(line)
+
+    num_list_text = "\n".join(num_lines)
+    any_instant = any(e["otp_now"] and e["otp"] for e in num_entries)
+    sms_status = (
+        f"<b>✅ OTP RECEIVED! +{otp_bonus:.2f} BDT ADDED PER OTP</b>"
+        if any_instant else "<b>📩 SMS STATUS: ⏳ WAITING...</b>"
+    )
+
+    text = (
+        f"✅ <b>YOUR NUMBERS ({len(num_entries)})</b> ✅\n\n"
+        f"<blockquote>🌍 COUNTRY: <code>{country_flag} {html.escape(country_name)}</code></blockquote>\n"
+        f"<blockquote>📶 RANGE: <code>{range_text}</code></blockquote>\n\n"
+        f"{num_list_text}\n\n"
+        f"{sms_status}"
+    )
+
+    # ★★★ Copy button for each number + same range + group ★★★
+    buttons = []
+    for entry in num_entries:
+        num_clean = entry["num"]
+        if HAS_COPY_BTN:
+            try:
+                btn = InlineKeyboardButton(
+                    text=f"📋 +{num_clean}",
+                    copy_text=CopyTextButton(text=f"+{num_clean}"),
+                    style="primary",
+                )
+            except Exception:
+                btn = InlineKeyboardButton(
+                    f"📋 +{num_clean}",
+                    callback_data=f"copy_text_{num_clean}",
+                    style="primary",
+                )
+        else:
+            btn = InlineKeyboardButton(
+                f"📋 +{num_clean}",
+                callback_data=f"copy_text_{num_clean}",
+                style="primary",
+            )
+        buttons.append([btn])
+
+    buttons.append([InlineKeyboardButton("🔄 SAME RANGE", callback_data="same_range", style="primary")])
+    buttons.append([InlineKeyboardButton("📢 OTP GROUP", url="https://t.me/FastTrack_OTP_Live_Feed", style="primary")])
+
+    keyboard = InlineKeyboardMarkup(buttons)
     try:
         await query.message.edit_text(text, parse_mode="HTML", reply_markup=keyboard)
     except Exception as e:
@@ -2211,10 +2256,11 @@ async def show_banned_users_list(update, context):
     text += f"\n📊 Total: {len(banned_list)}"
     await update.message.reply_text(text, parse_mode="Markdown", reply_markup=system_config_keyboard())
 
-# ==================== COPY CALLBACK ====================
+# ==================== COPY NUMBER CALLBACK (UPDATED #3) ====================
 async def copy_number_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle copy button press for numbers when CopyTextButton is unavailable."""
     query = update.callback_query
-    await query.answer("📋 Copied!", show_alert=False)
+    await query.answer("📋 Number copied!", show_alert=False)
 
 # ==================== MESSAGE HANDLER ====================
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2240,9 +2286,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             await update.message.reply_text(f"✅ Reply sent to user <code>{target_uid}</code>.", parse_mode="HTML", reply_markup=admin_main_keyboard())
         except Exception:
-            await update.message.reply_text("❌ Could not send the reply.", reply_markup=admin_main_keyboard())
+            await update.message.reply_text("❌ Could not send the reply. The user may have blocked the bot.", reply_markup=admin_main_keyboard())
         return
 
+    # Admin reply via native reply
     if is_admin(uid) and update.message.reply_to_message:
         replied_text = update.message.reply_to_message.text or ""
         match = re.search(r"SUPPORT_USER_ID:(\d+)", replied_text)
@@ -2255,11 +2302,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     parse_mode="HTML",
                     reply_markup=main_keyboard(target_uid),
                 )
-                await update.message.reply_text(f"✅ Reply sent to <code>{target_uid}</code>.", parse_mode="HTML")
+                await update.message.reply_text(f"✅ Reply sent to user <code>{target_uid}</code>.", parse_mode="HTML")
             except Exception:
-                await update.message.reply_text("❌ Could not send the reply.")
+                await update.message.reply_text("❌ Could not send the reply. The user may have blocked the bot.")
             return
 
+    # User support message
     if context.user_data.get("support_mode") and not is_admin(uid):
         context.user_data["support_mode"] = False
         user = update.effective_user
@@ -2274,8 +2322,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"💬 <b>Message:</b>\n{html.escape(text)}"
         )
         sent_count = 0
-        for admin_id in get_admin_ids():
-            if admin_id == uid: continue
+        admin_ids = get_admin_ids()
+        delivery_errors = []
+        for admin_id in admin_ids:
+            if admin_id == uid:
+                continue
             try:
                 await context.bot.send_message(
                     chat_id=admin_id,
@@ -2287,26 +2338,29 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
                 sent_count += 1
             except Exception as exc:
-                print(f"Support delivery failed: {exc}")
+                print(f"Support delivery failed for {uid} to admin {admin_id}: {exc}")
         if sent_count:
             await update.message.reply_text(
-                f"✅ আপনার message {sent_count} জন admin-এর কাছে পাঠানো হয়েছে।",
+                f"✅ আপনার message {sent_count} জন admin-এর কাছে পাঠানো হয়েছে।\nAdmin reply করলে আপনি এই bot-এ উত্তর পাবেন।",
                 reply_markup=main_keyboard(uid),
             )
         else:
             await update.message.reply_text(
-                "❌ এখন কোনো admin-এর কাছে message পৌঁছানো যায়নি।",
+                "❌ এখন কোনো admin-এর কাছে message পৌঁছানো যায়নি।\n\nAdmin-কে আগে এই bot খুলে /start দিতে হবে।",
                 reply_markup=main_keyboard(uid),
             )
         return
 
     # Withdraw flow
     if context.user_data.get("withdraw_mode") == "select_method":
-        await withdraw_method_selected(update, context); return
+        await withdraw_method_selected(update, context)
+        return
     if context.user_data.get("withdraw_mode") == "amount":
-        await withdraw_amount_received(update, context); return
+        await withdraw_amount_received(update, context)
+        return
     if context.user_data.get("withdraw_mode") == "number":
-        await withdraw_number_received(update, context); return
+        await withdraw_number_received(update, context)
+        return
 
     # Admin balance
     if context.user_data.get("add_balance_mode") and is_admin(uid):
@@ -2324,9 +2378,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # Admin ban/unban
     if context.user_data.get("admin_ban_mode") and is_admin(uid):
-        await process_ban_user(update, context); return
+        await process_ban_user(update, context)
+        return
     if context.user_data.get("admin_unban_mode") and is_admin(uid):
-        await process_unban_user(update, context); return
+        await process_unban_user(update, context)
+        return
 
     # CUSTOM RANGE
     if context.user_data.get("mode") == "custom_range":
@@ -2353,11 +2409,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("🚫 YOU ARE BANNED 🚫", reply_markup=main_keyboard(uid))
         return
 
+    # Cancel
     if text == "CANCEL":
         context.user_data.clear()
         await update.message.reply_text("❌ CANCELLED", reply_markup=main_keyboard(uid))
         return
 
+    # Main menu
     if text == "PROFILE":
         context.user_data["mode"] = None
         context.user_data["account_menu"] = True
@@ -2404,7 +2462,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if text == "REFER AND EARN" and context.user_data.get("account_menu"):
-        await refer_command(update, context); return
+        await refer_command(update, context)
+        return
 
     if text == "SEARCH OTP":
         context.user_data["mode"] = "search_otp"
@@ -2417,33 +2476,39 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if text == "GET 2FA":
-        await get_2fa_code(update, context); return
+        await get_2fa_code(update, context)
+        return
 
     if text == "GET NUMBER":
-        await show_app_selection(update, context); return
+        await show_app_selection(update, context)
+        return
 
     if context.user_data.get("mode") == "get_2fa":
-        await process_2fa_key(update, context); return
+        await process_2fa_key(update, context)
+        return
 
     if text == "LEADERBOARD":
-        await leaderboard_command(update, context); return
+        await leaderboard_command(update, context)
+        return
 
+    # SUPPORT BUTTON
     if text == "SUPPORT":
         if is_admin(uid):
             await update.message.reply_text(
-                "💬 <b>SUPPORT CHAT</b>\n\nUser-এর message-এর উপর Reply করুন।",
+                "💬 <b>SUPPORT CHAT</b>\n\nUser-এর message-এর উপর সরাসরি Reply করলে উত্তরটি সেই user-এর কাছে যাবে।",
                 parse_mode="HTML",
                 reply_markup=main_keyboard(uid),
             )
             return
         context.user_data["support_mode"] = True
         await update.message.reply_text(
-            "💬 <b>SUPPORT CHAT</b>\n\nআপনার সমস্যা লিখে পাঠান।",
+            "💬 <b>SUPPORT CHAT</b>\n\nআপনার সমস্যা বা message লিখে পাঠান। আমি সেটি admin-এর কাছে পাঠিয়ে দেব।",
             parse_mode="HTML",
             reply_markup=cancel_keyboard(),
         )
         return
 
+    # Admin panel
     if text == "ADMIN PANEL" and is_admin(uid):
         context.user_data["admin_mode"] = "main"
         await update.message.reply_text(
@@ -2466,7 +2531,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if text == "SUPPORT CHAT" and context.user_data.get("admin_mode") == "main" and is_admin(uid):
         await update.message.reply_text(
-            "💬 <b>SUPPORT CHAT</b>\n\nUser-এর message-এর উপর Reply করুন।",
+            "💬 <b>SUPPORT CHAT</b>\n\nUser-এর message-এর উপর সরাসরি Reply করুন। আপনার reply automatically সেই user-এর কাছে চলে যাবে।",
             parse_mode="HTML",
             reply_markup=admin_main_keyboard(),
         )
@@ -2482,15 +2547,17 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if text == "⏳ PENDING WITHDRAWALS" and is_admin(uid):
-        await show_pending_withdrawals(update, context); return
+        await show_pending_withdrawals(update, context)
+        return
 
     if text == "PENDING WITHDRAWALS" and context.user_data.get("withdrawal_admin_mode") == "main" and is_admin(uid):
-        await show_pending_withdrawals(update, context); return
+        await show_pending_withdrawals(update, context)
+        return
 
     if text == "SET MINIMUM WITHDRAW" and context.user_data.get("withdrawal_admin_mode") == "main" and is_admin(uid):
         context.user_data["withdrawal_admin_mode"] = "set_minimum"
         await update.message.reply_text(
-            f"📉 <b>SET MINIMUM WITHDRAW</b>\n\nCurrent: <code>{get_min_withdraw():.2f} BDT</code>\n\nনতুন minimum লিখুন:",
+            f"📉 <b>SET MINIMUM WITHDRAW</b>\n\nCurrent amount: <code>{get_min_withdraw():.2f} BDT</code>\n\nনতুন minimum amount BDT-তে লিখে পাঠান:",
             parse_mode="HTML",
             reply_markup=cancel_keyboard(),
         )
@@ -2500,17 +2567,17 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             new_minimum = float(text)
         except ValueError:
-            await update.message.reply_text("❌ সঠিক amount দিন।", reply_markup=cancel_keyboard())
+            await update.message.reply_text("❌ সঠিক amount দিন, যেমন: 50 বা 100", reply_markup=cancel_keyboard())
             return
         if new_minimum <= 0 or new_minimum > MAX_WITHDRAW:
-            await update.message.reply_text(f"❌ Amount 0-{MAX_WITHDRAW}-এর মধ্যে হতে হবে।", reply_markup=cancel_keyboard())
+            await update.message.reply_text(f"❌ Amount 0-এর বেশি এবং {MAX_WITHDRAW} BDT-এর মধ্যে হতে হবে।", reply_markup=cancel_keyboard())
             return
         settings = load_settings()
         settings["min_withdraw"] = new_minimum
         save_settings(settings)
         context.user_data["withdrawal_admin_mode"] = "main"
         await update.message.reply_text(
-            f"✅ <b>MINIMUM WITHDRAW UPDATED</b>\nNew: <code>{new_minimum:.2f} BDT</code>",
+            f"✅ <b>MINIMUM WITHDRAW UPDATED</b>\nNew minimum: <code>{new_minimum:.2f} BDT</code>",
             parse_mode="HTML",
             reply_markup=withdrawal_management_keyboard(),
         )
@@ -2586,135 +2653,512 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if text == "BAN USER LIST" and is_admin(uid):
-        await show_banned_users_list(update, context); return
+        await show_banned_users_list(update, context)
+        return
 
     if text == "BAN USER" and context.user_data.get("system_config_mode") == "main" and is_admin(uid):
-        await admin_ban_user_start(update, context); return
+        await admin_ban_user_start(update, context)
+        return
 
     if text == "UNBAN USER" and context.user_data.get("system_config_mode") == "main" and is_admin(uid):
-        await admin_unban_user_start(update, context); return
+        await admin_unban_user_start(update, context)
+        return
 
     if text == "ADD BALANCE" and context.user_data.get("system_config_mode") == "main" and is_admin(uid):
-        await admin_add_balance_start(update, context); return
+        await admin_add_balance_start(update, context)
+        return
 
     if text == "REMOVE BALANCE" and context.user_data.get("system_config_mode") == "main" and is_admin(uid):
-        await admin_remove_balance_start(update, context); return
+        await admin_remove_balance_start(update, context)
+        return
 
-    # Broadcast (truncated for brevity — keep your original code)
+    # ==================== BROADCAST ====================
     if text == "SEND MESSAGE TO ALL USERS" and is_admin(uid):
         context.user_data["broadcast_mode"] = True
         await update.message.reply_text(
             "📢 <b>ADMIN BROADCAST SYSTEM (PRO)</b>\n\n"
-            "💬 যা পাঠাবেন (Text/Photo/Video/Document/Voice/Audio/Animation/Sticker) – সকল ইউজারের কাছে যাবে।",
+            "💬 আপনি এখন যা পাঠাবেন (Text, Photo, Video, Document, Voice, Audio, Animation, Sticker) – সকল ইউজারের কাছে প্রফেশনাল হেডারসহ চলে যাবে।\n\n"
+            "✨ রেঞ্জ (যেমন: 237XXX) থাকলে তা অটোমেটিক ক্লিক-টু-কপি হয়ে যাবে।",
             parse_mode="HTML",
             reply_markup=cancel_keyboard()
         )
         return
 
-    # ... (keep your existing broadcast_mode block, BOT SETTINGS, ADMIN ADD/REMOVE, etc. from your original file) ...
+    if context.user_data.get("broadcast_mode") and is_admin(uid):
+        context.user_data["broadcast_mode"] = False
+        user_db = load_data(USER_DATA_FILE)
+        all_uids = list(user_db.keys())
+        if not all_uids:
+            await update.message.reply_text("❌ পাঠানোর জন্য কোনো ইউজার পাওয়া যায়নি!")
+            return
+        success_ids, fail_ids = [], []
+        status_msg = await update.message.reply_text(f"🚀 <b>ব্রডকাস্ট শুরু হয়েছে...</b>\n🎯 টার্গেট: {len(all_uids)} জন ইউজার।", parse_mode="HTML")
 
+        def format_broadcast_caption(caption_text):
+            if not caption_text:
+                return "<blockquote>📢 <b>ADMIN NOTICE :</b></blockquote>"
+            formatted = re.sub(r'(\d{3,}[xX]{3,})', r'<code>\1</code>', str(caption_text))
+            return f"<blockquote>📢 <b>ADMIN NOTICE :</b></blockquote>\n\n{formatted}"
+
+        for user_id_str in all_uids:
+            try:
+                target_id = int(user_id_str)
+                if update.message.text:
+                    await context.bot.send_message(chat_id=target_id, text=format_broadcast_caption(update.message.text), parse_mode="HTML")
+                elif update.message.photo:
+                    caption = format_broadcast_caption(update.message.caption) if update.message.caption else None
+                    await context.bot.send_photo(chat_id=target_id, photo=update.message.photo[-1].file_id, caption=caption, parse_mode="HTML" if caption else None)
+                elif update.message.video:
+                    caption = format_broadcast_caption(update.message.caption) if update.message.caption else None
+                    await context.bot.send_video(chat_id=target_id, video=update.message.video.file_id, caption=caption, parse_mode="HTML" if caption else None)
+                elif update.message.document:
+                    caption = format_broadcast_caption(update.message.caption) if update.message.caption else None
+                    await context.bot.send_document(chat_id=target_id, document=update.message.document.file_id, caption=caption, parse_mode="HTML" if caption else None)
+                elif update.message.audio:
+                    caption = format_broadcast_caption(update.message.caption) if update.message.caption else None
+                    await context.bot.send_audio(chat_id=target_id, audio=update.message.audio.file_id, caption=caption, parse_mode="HTML" if caption else None)
+                elif update.message.voice:
+                    caption = format_broadcast_caption(update.message.caption) if update.message.caption else None
+                    await context.bot.send_voice(chat_id=target_id, voice=update.message.voice.file_id, caption=caption, parse_mode="HTML" if caption else None)
+                elif update.message.animation:
+                    caption = format_broadcast_caption(update.message.caption) if update.message.caption else None
+                    await context.bot.send_animation(chat_id=target_id, animation=update.message.animation.file_id, caption=caption, parse_mode="HTML" if caption else None)
+                elif update.message.sticker:
+                    await context.bot.send_sticker(chat_id=target_id, sticker=update.message.sticker.file_id)
+                else:
+                    try:
+                        await context.bot.copy_message(chat_id=target_id, from_chat_id=update.message.chat_id, message_id=update.message.message_id)
+                    except:
+                        await context.bot.send_message(chat_id=target_id, text="📢 <b>ADMIN NOTICE :</b>\n\nআপনার জন্য একটি নতুন বার্তা আছে, কিন্তু এটি প্রদর্শন করা সম্ভব হয়নি।", parse_mode="HTML")
+                success_ids.append(user_id_str)
+            except Exception as e:
+                print(f"Broadcast fail to {user_id_str}: {e}")
+                fail_ids.append(user_id_str)
+            await asyncio.sleep(0.05)
+
+        report_text = (
+            f"✅ <b>ADMIN NOTICE COMPLETE !</b>\n\n"
+            f"📊 <b>BROADCAST REPORT:</b>\n\n"
+            f"<blockquote>✅ SUCCESSFULLY SENT: {len(success_ids)} USERS !</blockquote>\n"
+            f"<blockquote>❌ FAILED TO SEND: {len(fail_ids)} USERS !</blockquote>"
+        )
+        await status_msg.delete()
+        await context.bot.send_message(chat_id=uid, text=report_text, parse_mode="HTML", reply_markup=main_keyboard(uid))
+
+        random_suffix = ''.join(random.choices(string.ascii_uppercase + string.digits, k=5))
+        if success_ids:
+            s_file = io.BytesIO(("\n".join(success_ids)).encode()); s_file.name = f"SUCCESS_{random_suffix}.txt"
+            await context.bot.send_document(chat_id=uid, document=s_file, caption="✅ Success User List")
+        if fail_ids:
+            f_file = io.BytesIO(("\n".join(fail_ids)).encode()); f_file.name = f"FAILED_{random_suffix}.txt"
+            await context.bot.send_document(chat_id=uid, document=f_file, caption="❌ Failed User List")
+        return
+
+    # ==================== BOT SETTINGS ====================
+    if text == "BOT SETTINGS" and context.user_data.get("admin_mode") == "main" and is_admin(uid):
+        context.user_data["bot_settings_mode"] = "main"
+        context.user_data["zenex_config_mode"] = None
+        await update.message.reply_text("⚙️ <b>BOT SETTINGS</b>", parse_mode="HTML", reply_markup=bot_settings_keyboard())
+        return
+
+    if text == "BACK TO BOT SETTINGS" and is_admin(uid):
+        context.user_data["bot_settings_mode"] = "main"
+        context.user_data["zenex_config_mode"] = None
+        await update.message.reply_text("⚙️ <b>BOT SETTINGS</b>", parse_mode="HTML", reply_markup=bot_settings_keyboard())
+        return
+
+    if text == "ZENEX CONFIG" and context.user_data.get("bot_settings_mode") == "main" and is_admin(uid):
+        context.user_data["zenex_config_mode"] = "main"
+        await update.message.reply_text("📡 <b>ZENEX PANEL CONFIG</b>", parse_mode="HTML", reply_markup=zenex_config_keyboard())
+        return
+
+    if text == "SERVICE MANAGEMENT" and context.user_data.get("admin_mode") == "main" and is_admin(uid):
+        context.user_data["service_mgmt_mode"] = "main"
+        await update.message.reply_text("🔧 <b>SERVICE MANAGEMENT</b>", parse_mode="HTML", reply_markup=service_management_keyboard())
+        return
+
+    # ==================== ADD ADMIN ====================
+    if text == "ADD ADMIN" and context.user_data.get("bot_settings_mode") == "main" and is_admin(uid):
+        context.user_data["bot_settings_mode"] = "add_admin"
+        s = load_settings()
+        admin_list = "\n".join(f"• <code>{a}</code>" for a in s.get("admins", []))
+        await update.message.reply_text(
+            f"➕ <b>ADD ADMIN</b>\n\n<blockquote>Current admins:\n{admin_list}</blockquote>\n\nSend the <b>Telegram User ID</b> to add as admin:",
+            parse_mode="HTML", reply_markup=cancel_keyboard())
+        return
+
+    if context.user_data.get("bot_settings_mode") == "add_admin" and is_admin(uid):
+        if not text.lstrip("-").isdigit():
+            await update.message.reply_text("❌ Invalid ID! Send a numeric Telegram ID.")
+            return
+        new_admin_id = int(text)
+        s = load_settings()
+        admins = s.get("admins", [])
+        if new_admin_id in admins:
+            await update.message.reply_text("⚠️ This user is already an admin!", reply_markup=bot_settings_keyboard())
+        else:
+            admins.append(new_admin_id)
+            s["admins"] = admins
+            save_settings(s)
+            await update.message.reply_text(
+                f"✅ <b>ADMIN ADDED!</b>\n<blockquote>🆔 ID: <code>{new_admin_id}</code></blockquote>",
+                parse_mode="HTML", reply_markup=bot_settings_keyboard())
+        context.user_data["bot_settings_mode"] = "main"
+        return
+
+    if text == "REMOVE ADMIN" and context.user_data.get("bot_settings_mode") == "main" and is_admin(uid):
+        context.user_data["bot_settings_mode"] = "remove_admin"
+        s = load_settings()
+        admin_list = "\n".join(f"• <code>{a}</code>" for a in s.get("admins", []))
+        await update.message.reply_text(
+            f"➖ <b>REMOVE ADMIN</b>\n\n<blockquote>Current admins:\n{admin_list}</blockquote>\n\nSend the <b>Telegram User ID</b> to remove from admin:",
+            parse_mode="HTML", reply_markup=cancel_keyboard())
+        return
+
+    if context.user_data.get("bot_settings_mode") == "remove_admin" and is_admin(uid):
+        if not text.lstrip("-").isdigit():
+            await update.message.reply_text("❌ Invalid ID! Send a numeric Telegram ID.")
+            return
+        rem_id = int(text)
+        s = load_settings()
+        admins = s.get("admins", [])
+        if rem_id not in admins:
+            await update.message.reply_text("⚠️ This user is not an admin!", reply_markup=bot_settings_keyboard())
+        elif rem_id == ADMIN_ID:
+            await update.message.reply_text("⚠️ Cannot remove primary admin!", reply_markup=bot_settings_keyboard())
+        else:
+            admins.remove(rem_id)
+            s["admins"] = admins
+            save_settings(s)
+            await update.message.reply_text(
+                f"✅ <b>ADMIN REMOVED!</b>\n<blockquote>🆔 ID: <code>{rem_id}</code></blockquote>",
+                parse_mode="HTML", reply_markup=bot_settings_keyboard())
+        context.user_data["bot_settings_mode"] = "main"
+        return
+
+    # ==================== SET OTP GROUP LINK ====================
+    if text == "SET OTP GROUP LINK" and context.user_data.get("bot_settings_mode") == "main" and is_admin(uid):
+        context.user_data["bot_settings_mode"] = "set_otp_group_link"
+        await update.message.reply_text(
+            "📢 <b>SET OTP GROUP LINK</b>\n\nআপনার OTP Group-এর লিংক পাঠান (যেমন: https://t.me/YourGroup)",
+            parse_mode="HTML", reply_markup=cancel_keyboard())
+        return
+
+    if context.user_data.get("bot_settings_mode") == "set_otp_group_link" and is_admin(uid):
+        s = load_settings()
+        s["otp_group_url"] = text.strip()
+        save_settings(s)
+        context.user_data["bot_settings_mode"] = "main"
+        await update.message.reply_text(
+            f"✅ <b>OTP GROUP LINK UPDATED</b>\n<blockquote>🔗 {html.escape(text)}</blockquote>",
+            parse_mode="HTML", reply_markup=bot_settings_keyboard())
+        return
+
+    # ==================== SET FORCE CHANNEL ====================
+    if text == "SET FORCE CHANNEL" and context.user_data.get("bot_settings_mode") == "main" and is_admin(uid):
+        context.user_data["bot_settings_mode"] = "set_force_channel"
+        await update.message.reply_text(
+            "📢 <b>SET FORCE CHANNEL</b>\n\nআপনার Force Join Channel-এর লিংক পাঠান (যেমন: https://t.me/YourChannel)",
+            parse_mode="HTML", reply_markup=cancel_keyboard())
+        return
+
+    if context.user_data.get("bot_settings_mode") == "set_force_channel" and is_admin(uid):
+        s = load_settings()
+        s["force_join_channel"] = text.strip()
+        save_settings(s)
+        context.user_data["bot_settings_mode"] = "main"
+        await update.message.reply_text(
+            f"✅ <b>FORCE CHANNEL UPDATED</b>\n<blockquote>🔗 {html.escape(text)}</blockquote>",
+            parse_mode="HTML", reply_markup=bot_settings_keyboard())
+        return
+
+    # ==================== SET OTP CHAT ID ====================
+    if text == "SET OTP CHAT ID" and context.user_data.get("bot_settings_mode") == "main" and is_admin(uid):
+        context.user_data["bot_settings_mode"] = "set_otp_chat_id"
+        await update.message.reply_text(
+            "📢 <b>SET OTP CHAT ID</b>\n\nOTP Group-এর Chat ID পাঠান (যেমন: -1001234567890)",
+            parse_mode="HTML", reply_markup=cancel_keyboard())
+        return
+
+    if context.user_data.get("bot_settings_mode") == "set_otp_chat_id" and is_admin(uid):
+        try:
+            chat_id = int(text.strip())
+        except ValueError:
+            await update.message.reply_text("❌ Invalid Chat ID!", reply_markup=cancel_keyboard())
+            return
+        s = load_settings()
+        s["otp_group_chat_id"] = chat_id
+        save_settings(s)
+        context.user_data["bot_settings_mode"] = "main"
+        await update.message.reply_text(
+            f"✅ <b>OTP CHAT ID UPDATED</b>\n<blockquote>🆔 <code>{chat_id}</code></blockquote>",
+            parse_mode="HTML", reply_markup=bot_settings_keyboard())
+        return
+
+    # ==================== SET API KEY ====================
+    if text == "SET API KEY" and context.user_data.get("zenex_config_mode") == "main" and is_admin(uid):
+        context.user_data["zenex_config_mode"] = "set_api_key"
+        await update.message.reply_text(
+            "🔑 <b>SET API KEY</b>\n\nZenex API Key পাঠান:",
+            parse_mode="HTML", reply_markup=cancel_keyboard())
+        return
+
+    if context.user_data.get("zenex_config_mode") == "set_api_key" and is_admin(uid):
+        s = load_settings()
+        s["zenex_api_key"] = text.strip()
+        save_settings(s)
+        context.user_data["zenex_config_mode"] = "main"
+        await update.message.reply_text(
+            f"✅ <b>API KEY UPDATED</b>\n<blockquote>🔑 <code>{html.escape(text[:10])}...</code></blockquote>",
+            parse_mode="HTML", reply_markup=zenex_config_keyboard())
+        return
+
+    # ==================== SET BASE URL ====================
+    if text == "SET BASE URL" and context.user_data.get("zenex_config_mode") == "main" and is_admin(uid):
+        context.user_data["zenex_config_mode"] = "set_base_url"
+        await update.message.reply_text(
+            "🌐 <b>SET BASE URL</b>\n\nZenex Base URL পাঠান (যেমন: https://api.zenexnetwork.com):",
+            parse_mode="HTML", reply_markup=cancel_keyboard())
+        return
+
+    if context.user_data.get("zenex_config_mode") == "set_base_url" and is_admin(uid):
+        s = load_settings()
+        s["zenex_base_url"] = text.strip()
+        save_settings(s)
+        context.user_data["zenex_config_mode"] = "main"
+        await update.message.reply_text(
+            f"✅ <b>BASE URL UPDATED</b>\n<blockquote>🌐 <code>{html.escape(text)}</code></blockquote>",
+            parse_mode="HTML", reply_markup=zenex_config_keyboard())
+        return
+
+    # ==================== SET ALLOWED SERVICES ====================
+    if text == "SET ALLOWED SERVICES" and context.user_data.get("zenex_config_mode") == "main" and is_admin(uid):
+        context.user_data["zenex_config_mode"] = "set_allowed_services"
+        s = load_settings()
+        current = ", ".join(s.get("allowed_services", []))
+        await update.message.reply_text(
+            f"⚙️ <b>SET ALLOWED SERVICES</b>\n\n<blockquote>Current: {html.escape(current)}</blockquote>\n\nSend comma-separated service names (e.g., Facebook, Instagram, WhatsApp):",
+            parse_mode="HTML", reply_markup=cancel_keyboard())
+        return
+
+    if context.user_data.get("zenex_config_mode") == "set_allowed_services" and is_admin(uid):
+        services = [x.strip() for x in text.split(",") if x.strip()]
+        if not services:
+            await update.message.reply_text("❌ Empty list!", reply_markup=cancel_keyboard())
+            return
+        s = load_settings()
+        s["allowed_services"] = services
+        save_settings(s)
+        context.user_data["zenex_config_mode"] = "main"
+        await update.message.reply_text(
+            f"✅ <b>ALLOWED SERVICES UPDATED</b>\n<blockquote>📋 {html.escape(', '.join(services))}</blockquote>",
+            parse_mode="HTML", reply_markup=zenex_config_keyboard())
+        return
+
+    # ==================== VIEW ZENEX CONFIG ====================
+    if text == "VIEW ZENEX CONFIG" and context.user_data.get("zenex_config_mode") == "main" and is_admin(uid):
+        s = load_settings()
+        api_key, base_url = get_api_credentials()
+        msg = (
+            f"📡 <b>ZENEX CONFIG</b>\n\n"
+            f"<blockquote>🔑 API KEY: <code>{html.escape(api_key[:10])}...</code></blockquote>\n"
+            f"<blockquote>🌐 BASE URL: <code>{html.escape(base_url)}</code></blockquote>\n"
+            f"<blockquote>📋 SERVICES: {html.escape(', '.join(s.get('allowed_services', [])))}</blockquote>"
+        )
+        await update.message.reply_text(msg, parse_mode="HTML", reply_markup=zenex_config_keyboard())
+        return
+
+    # ==================== SERVICE MANAGEMENT ====================
+    if text == "ADD SERVICE" and context.user_data.get("service_mgmt_mode") == "main" and is_admin(uid):
+        context.user_data["service_mgmt_mode"] = "add_service"
+        await update.message.reply_text(
+            "➕ <b>ADD SERVICE</b>\n\nFormat: <code>ServiceName|Range1,Range2</code>\nExample: <code>Facebook|123XXX,456XXX</code>",
+            parse_mode="HTML", reply_markup=cancel_keyboard())
+        return
+
+    if context.user_data.get("service_mgmt_mode") == "add_service" and is_admin(uid):
+        if "|" not in text:
+            await update.message.reply_text("❌ Invalid format! Use: Name|Range1,Range2", reply_markup=cancel_keyboard())
+            return
+        name, ranges = text.split("|", 1)
+        name = name.strip()
+        range_list = [r.strip().upper() for r in ranges.split(",") if r.strip()]
+        if not name or not range_list:
+            await update.message.reply_text("❌ Invalid format!", reply_markup=cancel_keyboard())
+            return
+        s = load_settings()
+        manual = s.get("manual_services", [])
+        manual.append({"name": name, "ranges": range_list})
+        s["manual_services"] = manual
+        save_settings(s)
+        context.user_data["service_mgmt_mode"] = "main"
+        await update.message.reply_text(
+            f"✅ <b>SERVICE ADDED</b>\n<blockquote>📋 {html.escape(name)}: {html.escape(', '.join(range_list))}</blockquote>",
+            parse_mode="HTML", reply_markup=service_management_keyboard())
+        return
+
+    if text == "REMOVE SERVICE" and context.user_data.get("service_mgmt_mode") == "main" and is_admin(uid):
+        s = load_settings()
+        manual = s.get("manual_services", [])
+        if not manual:
+            await update.message.reply_text("📜 No manual services to remove.", reply_markup=service_management_keyboard())
+            return
+        lines = "\n".join(f"{i+1}. {html.escape(m['name'])}: {html.escape(', '.join(m['ranges']))}" for i, m in enumerate(manual))
+        context.user_data["service_mgmt_mode"] = "remove_service"
+        await update.message.reply_text(
+            f"➖ <b>REMOVE SERVICE</b>\n\n<blockquote>{lines}</blockquote>\n\nSend the service number to remove:",
+            parse_mode="HTML", reply_markup=cancel_keyboard())
+        return
+
+    if context.user_data.get("service_mgmt_mode") == "remove_service" and is_admin(uid):
+        try:
+            idx = int(text) - 1
+        except ValueError:
+            await update.message.reply_text("❌ Invalid number!", reply_markup=cancel_keyboard())
+            return
+        s = load_settings()
+        manual = s.get("manual_services", [])
+        if idx < 0 or idx >= len(manual):
+            await update.message.reply_text("❌ Number out of range!", reply_markup=cancel_keyboard())
+            return
+        removed = manual.pop(idx)
+        s["manual_services"] = manual
+        save_settings(s)
+        context.user_data["service_mgmt_mode"] = "main"
+        await update.message.reply_text(
+            f"✅ <b>SERVICE REMOVED</b>\n<blockquote>📋 {html.escape(removed['name'])}</blockquote>",
+            parse_mode="HTML", reply_markup=service_management_keyboard())
+        return
+
+    if text == "LIST SERVICES" and context.user_data.get("service_mgmt_mode") == "main" and is_admin(uid):
+        s = load_settings()
+        manual = s.get("manual_services", [])
+        if not manual:
+            await update.message.reply_text("📜 No manual services configured.", reply_markup=service_management_keyboard())
+            return
+        lines = "\n".join(f"{i+1}. <b>{html.escape(m['name'])}</b>: {html.escape(', '.join(m['ranges']))}" for i, m in enumerate(manual))
+        await update.message.reply_text(
+            f"📋 <b>MANUAL SERVICES</b>\n\n{lines}",
+            parse_mode="HTML", reply_markup=service_management_keyboard())
+        return
+
+    # Fallback
     await update.message.reply_text(
-        "🤔 আমি বুঝতে পারিনি। মেনু থেকে একটি অপশন বেছে নিন।",
+        "🤔 আমি বুঝতে পারিনি। দয়া করে মেনু থেকে একটি অপশন বেছে নিন।",
         reply_markup=main_keyboard(uid)
     )
 
-# ==================== CALLBACK HANDLER (FIX #1) ====================
+# ==================== CALLBACK QUERY HANDLER ====================
 async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     data = query.data
     uid = query.from_user.id
 
+    # -------- Copy number (updated #3) --------
     if data.startswith("copy_text_"):
-        await copy_number_callback(update, context); return
+        await copy_number_callback(update, context)
+        return
 
+    # -------- Withdraw --------
     if data == "withdraw_start":
         context.user_data["withdraw_mode"] = "select_method"
         await query.message.edit_text(
-            "💸 <b>SELECT WITHDRAW METHOD</b>",
+            "💸 <b>SELECT WITHDRAW METHOD</b>\n\nনিচের যেকোনো একটি নির্বাচন করুন:",
             parse_mode="HTML",
             reply_markup=withdraw_method_keyboard()
         )
         return
 
     if data == "withdraw_confirm":
-        await process_withdraw_confirm(update, context); return
+        await process_withdraw_confirm(update, context)
+        return
+
     if data == "withdraw_cancel":
-        await process_withdraw_cancel(update, context); return
+        await process_withdraw_cancel(update, context)
+        return
+
     if data == "withdraw_admin_back":
-        await query.message.edit_text("🔙 Back.", reply_markup=withdrawal_management_keyboard()); return
+        await query.message.edit_text("🔙 Back to withdrawal menu.", reply_markup=withdrawal_management_keyboard())
+        return
 
     if data.startswith("admin_approve_"):
-        await admin_approve_withdraw(update, context, data.replace("admin_approve_", "")); return
-    if data.startswith("admin_reject_"):
-        await admin_reject_withdraw(update, context, data.replace("admin_reject_", "")); return
+        payment_id = data.replace("admin_approve_", "")
+        await admin_approve_withdraw(update, context, payment_id)
+        return
 
+    if data.startswith("admin_reject_"):
+        payment_id = data.replace("admin_reject_", "")
+        await admin_reject_withdraw(update, context, payment_id)
+        return
+
+    # -------- Support reply --------
     if data.startswith("support_reply_"):
         target_uid = data.replace("support_reply_", "")
         context.user_data["support_reply_uid"] = target_uid
         await query.message.reply_text(
-            f"↩️ Reply to <code>{target_uid}</code>.\n\nCANCEL দিয়ে বাতিল:",
+            f"↩️ Reply to user <code>{target_uid}</code>.\n\nআপনার বার্তা লিখুন (CANCEL দিয়ে বাতিল):",
             parse_mode="HTML",
             reply_markup=cancel_keyboard()
         )
         return
 
+    # -------- Full logs --------
     if data.startswith("full_logs_"):
         target_uid = data.replace("full_logs_", "")
-        if not is_admin(uid): return
+        if not is_admin(uid):
+            return
         try:
             with open(ACTIVITY_LOGS_FILE, "r") as f:
                 logs = json.load(f)
-        except: logs = []
+        except:
+            logs = []
         user_logs = [l for l in logs if str(l.get("uid")) == str(target_uid)]
         if not user_logs:
-            await query.message.reply_text("❌ No logs.")
+            await query.message.reply_text("❌ No logs found for this user.")
             return
         content = "\n".join(
             f"[{l.get('date','')} {l.get('time','')}] {l.get('action','')}: {json.dumps(l.get('details',{}))}"
             for l in user_logs[-500:]
         )
         f = io.BytesIO(content.encode()); f.name = f"LOGS_{target_uid}.txt"
-        await query.message.reply_document(document=f, caption=f"📂 Logs for {target_uid}")
+        await query.message.reply_document(document=f, caption=f"📂 Logs for {target_uid} (last 500)")
         return
 
+    # -------- Referral --------
     if data.startswith("my_ref_"):
         target_uid = data.replace("my_ref_", "")
-        count = get_referral_count(target_uid)
-        await query.message.reply_text(
-            f"👥 <b>YOUR REFERRAL STATS</b>\n\n"
-            f"<blockquote>🔗 REFERS: {count}</blockquote>\n"
-            f"<blockquote>💰 EARNED: {count*REFERRAL_PRICE:.2f} BDT</blockquote>",
-            parse_mode="HTML"
-        )
+        try:
+            count = get_referral_count(target_uid)
+            total = count * REFERRAL_PRICE
+            await query.message.reply_text(
+                f"👥 <b>YOUR REFERRAL STATS</b>\n\n"
+                f"<blockquote>🔗 TOTAL REFERS: {count}</blockquote>\n"
+                f"<blockquote>💰 TOTAL EARNED: {total:.2f} BDT</blockquote>",
+                parse_mode="HTML"
+            )
+        except Exception:
+            pass
         return
 
-    # ★★★ FIX #1: Country name + flag on range buttons ★★★
+    # -------- App selection --------
     if data.startswith("sel_app_"):
         app_name = data.replace("sel_app_", "")
-        context.user_data["_current_app_name"] = app_name
         top = context.user_data.get("top_ranges_by_app") or _ranges_cache.get("data") or {}
         app_info = top.get(app_name)
         if not app_info or not app_info.get("ranges"):
             await query.message.edit_text("❌ No ranges available for this app.")
             return
         ranges = app_info["ranges"]
-        btns = []
+        btns, row = [], []
         for r in ranges[:20]:
-            clean_r = str(r).replace("X", "").replace("x", "").replace("+", "").strip()
-            flag, country = get_country_info(clean_r) if clean_r else ("🌍", "Unknown")
-            flag_tg = get_country_tg_flag(flag)
-            btn_label = f"{flag_tg} {country} | {r}"
-            btns.append([InlineKeyboardButton(
-                btn_label,
-                callback_data=f"range_{r}",
-                api_kwargs={"style": "primary"}
-            )])
+            row.append(InlineKeyboardButton(r, callback_data=f"range_{r}", style="primary"))
+            if len(row) == 2:
+                btns.append(row); row = []
+        if row: btns.append(row)
         btns.append([InlineKeyboardButton("🔙 BACK", callback_data="back_services", style="primary")])
         await query.message.edit_text(
-            f"📱 <b>{html.escape(app_name)}</b>\n\n"
-            f"<b>SELECT COUNTRY / RANGE:</b>\n"
-            f"<blockquote>🌍 Country name + range দেখানো হচ্ছে</blockquote>",
+            f"📱 <b>{html.escape(app_name)}</b>\n\n<b>SELECT RANGE:</b>",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(btns)
         )
@@ -2729,21 +3173,16 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         except (ValueError, IndexError):
             await query.message.edit_text("❌ Service not found.")
             return
-        context.user_data["_current_app_name"] = svc.get("name", "")
         ranges = svc.get("ranges", [])
-        btns = []
+        btns, row = [], []
         for r in ranges[:20]:
-            clean_r = str(r).replace("X", "").replace("x", "").replace("+", "").strip()
-            flag, country = get_country_info(clean_r) if clean_r else ("🌍", "Unknown")
-            flag_tg = get_country_tg_flag(flag)
-            btns.append([InlineKeyboardButton(
-                f"{flag_tg} {country} | {r}",
-                callback_data=f"range_{r}",
-                api_kwargs={"style": "primary"}
-            )])
+            row.append(InlineKeyboardButton(r, callback_data=f"range_{r}", style="primary"))
+            if len(row) == 2:
+                btns.append(row); row = []
+        if row: btns.append(row)
         btns.append([InlineKeyboardButton("🔙 BACK", callback_data="back_services", style="primary")])
         await query.message.edit_text(
-            f"📱 <b>{html.escape(svc['name'])}</b>\n\n<b>SELECT COUNTRY / RANGE:</b>",
+            f"📱 <b>{html.escape(svc['name'])}</b>\n\n<b>SELECT RANGE:</b>",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(btns)
         )
@@ -2751,37 +3190,19 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
     if data.startswith("range_"):
         range_text = data.replace("range_", "")
-        _ctx_app = context.user_data.get("_current_app_name") or "auto"
-        await fast_allocate_number(query, context, range_text, _ctx_app)
+        await fast_allocate_number(query, context, range_text, "auto")
         return
 
     if data == "same_range":
         last = last_range.get(uid)
         if not last:
-            await query.message.edit_text("❌ No previous range. Use GET NUMBER.")
+            await query.message.edit_text("❌ No previous range. Please use GET NUMBER.")
             return
-        _ctx_app = context.user_data.get("_current_app_name") or "auto"
-        await fast_allocate_number(query, context, last, _ctx_app)
+        await fast_allocate_number(query, context, last, "auto")
         return
 
     if data == "back_services":
-        top = context.user_data.get("top_ranges_by_app") or _ranges_cache.get("data")
-        if not top:
-            top, err = await fetch_top55_ranges_by_app()
-            if err or not top:
-                await query.message.edit_text("❌ Could not load ranges.")
-                return
-            _ranges_cache["data"] = top
-        zenex_rows = build_app_buttons_from_cache(top)
-        manual_rows = build_manual_service_buttons()
-        all_rows = zenex_rows + manual_rows
-        all_rows.append([InlineKeyboardButton("⚙️ CUSTOM RANGE", callback_data="custom_range",
-                                               api_kwargs={"style": "primary"})])
-        await query.message.edit_text(
-            f'{get_tg_emoji("get_number_btn")} <b>SELECT APP TO GET NUMBER</b>\n━━━━━━━━━━━━━━━━━━━━━',
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(all_rows)
-        )
+        await show_app_selection_from_callback(query, context)
         return
 
     if data == "custom_range":
@@ -2795,12 +3216,32 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         )
         return
 
-# ==================== START ====================
+async def show_app_selection_from_callback(query, context):
+    top = context.user_data.get("top_ranges_by_app") or _ranges_cache.get("data")
+    if not top:
+        top, err = await fetch_top55_ranges_by_app()
+        if err or not top:
+            await query.message.edit_text("❌ Could not load ranges.")
+            return
+        _ranges_cache["data"] = top
+    zenex_rows = build_app_buttons_from_cache(top)
+    manual_rows = build_manual_service_buttons()
+    all_rows = zenex_rows + manual_rows
+    all_rows.append([InlineKeyboardButton("⚙️ CUSTOM RANGE", callback_data="custom_range",
+                                           api_kwargs={"style": "primary"})])
+    await query.message.edit_text(
+        f'{get_tg_emoji("get_number_btn")} <b>SELECT APP TO GET NUMBER</b>\n━━━━━━━━━━━━━━━━━━━━━',
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(all_rows)
+    )
+
+# ==================== START COMMAND ====================
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     if is_user_banned(uid):
         await update.message.reply_text("🚫 YOU ARE BANNED 🚫", reply_markup=main_keyboard(uid))
         return
+
     user = get_user(uid)
     data = load_data()
     data[str(uid)]["full_name"] = update.effective_user.full_name
@@ -2808,6 +3249,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         data[str(uid)]["username"] = update.effective_user.username
     save_data(data)
 
+    # Referral
     if context.args:
         param = context.args[0]
         if param.isdigit() and int(param) != uid:
@@ -2822,6 +3264,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     save_referral_data(referral_data)
                     count = get_referral_count(referrer) + 1
                     update_referral_count(referrer, count)
+                    if REFERRAL_PRICE > 0:
+                        await update_db_balance(referrer, REFERRAL_PRICE)
 
     await update.message.reply_text(WELCOME_MESSAGE, parse_mode="HTML", reply_markup=main_keyboard(uid))
 
@@ -2834,6 +3278,8 @@ async def post_init(app):
         print(f"Bot started: @{BOT_USERNAME}")
     except Exception as e:
         print(f"post_init error: {e}")
+
+    # Start background tasks
     asyncio.create_task(_bg_refresh_ranges())
     asyncio.create_task(monitor_loop(app))
     asyncio.create_task(worker())
@@ -2841,9 +3287,12 @@ async def post_init(app):
 # ==================== MAIN ====================
 def main():
     app = ApplicationBuilder().token(BOT_TOKEN).post_init(post_init).build()
+
+    # Handlers
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(CallbackQueryHandler(handle_callback_query))
+
     print("Bot is running...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
